@@ -1,21 +1,10 @@
-import { join, resolve, relative, dirname, isAbsolute, sep } from 'path';
+import { join, resolve, relative, dirname } from 'path';
 import { homedir } from 'os';
-import { readdir, stat, readFile, writeFile, open, unlink, mkdir, access, rename, copyFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
-import { constants, lstatSync, realpathSync } from 'node:fs';
-import trash from 'trash';
+import { readdir, stat, readFile, writeFile, unlink, mkdir, access, rename, copyFile } from 'node:fs/promises';
+import { constants, realpathSync } from 'node:fs';
 import { FrontmatterHandler } from './frontmatter.js';
 import { PathFilter } from './pathfilter.js';
 import { generateObsidianUri } from './uri.js';
-/**
- * True when `target` is `vault` or sits inside it. A cross-drive target on
- * Windows makes `relative()` return an absolute path ("D:\\x"), which a plain
- * `startsWith('..')` check misses. `pathImpl` lets tests pass `path.win32`.
- */
-export function isInsideVault(vault, target, pathImpl = { relative, isAbsolute, sep }) {
-    const rel = pathImpl.relative(vault, target);
-    return rel !== '..' && !rel.startsWith('..' + pathImpl.sep) && !pathImpl.isAbsolute(rel);
-}
 /**
  * Map a filesystem write failure to a clear, accurate Error.
  *
@@ -64,19 +53,11 @@ export class FileSystemService {
     vaultPath;
     frontmatterHandler;
     pathFilter;
-    // shortcut: instance-local locks only, add cross-process coordination if shared-vault writers need it.
-    writeChains = new Map();
-    // The vault path as the user wrote it, resolved but not through symlinks.
-    // Absolute paths built from it must still be recognized as inside the vault.
-    lexicalVaultPath;
     constructor(vaultPath, pathFilter, frontmatterHandler) {
         this.vaultPath = vaultPath;
         const resolved = resolve(vaultPath);
-        this.lexicalVaultPath = resolved;
         try {
-            // native returns the on-disk name (case, Unicode folding, Windows 8.3
-            // short names expanded), matching what resolvePath compares against.
-            this.vaultPath = realpathSync.native(resolved);
+            this.vaultPath = realpathSync(resolved);
         }
         catch {
             // Vault path doesn't exist yet or is inaccessible; fall back to lexical resolution
@@ -100,161 +81,70 @@ export class FileSystemService {
         }
         // Normalize path separators for cross-platform comparison (Windows backslashes)
         const normalized = p.replace(/\\/g, '/');
+        const vaultPrefix = this.vaultPath.replace(/\\/g, '/');
         // Strip vault path prefix before stripping leading slash, so absolute paths
-        // like "/Users/me/vault/wiki/note.md" are handled correctly. Check both the
-        // real path and the path as given, which differ when the vault or one of
-        // its parents is a symlink (e.g. /var -> /private/var on macOS).
-        for (const vault of [this.vaultPath, this.lexicalVaultPath]) {
-            const vaultPrefix = vault.replace(/\\/g, '/');
-            if (normalized.startsWith(vaultPrefix + '/')) {
-                return normalized.slice(vaultPrefix.length + 1);
-            }
-            if (normalized === vaultPrefix) {
-                return '';
-            }
+        // like "/Users/me/vault/wiki/note.md" are handled correctly.
+        if (normalized.startsWith(vaultPrefix + '/')) {
+            p = normalized.slice(vaultPrefix.length + 1);
         }
-        return p.startsWith('/') ? p.slice(1) : p;
+        else if (normalized === vaultPrefix) {
+            p = '';
+        }
+        else if (p.startsWith('/')) {
+            p = p.slice(1);
+        }
+        return p;
     }
-    resolvePath(relativePath, followSymlinks = false) {
+    resolvePath(relativePath) {
         const normalizedPath = this.normalizePath(relativePath);
-        // A drive-qualified or still-absolute path ("C:/outside/x.md") is not
-        // vault-relative; joining it would nest the drive inside the vault path.
-        if (/^[a-zA-Z]:/.test(normalizedPath) || isAbsolute(normalizedPath)) {
-            throw new Error(`Path traversal not allowed: ${relativePath}. Paths must be within the vault directory.`);
-        }
         const fullPath = resolve(join(this.vaultPath, normalizedPath));
         // Security check: ensure path is within vault (lexical)
-        if (!isInsideVault(this.vaultPath, fullPath)) {
+        const relativeToVault = relative(this.vaultPath, fullPath);
+        if (relativeToVault.startsWith('..')) {
             throw new Error(`Path traversal not allowed: ${relativePath}. Paths must be within the vault directory.`);
         }
-        // Walk missing parents to the nearest existing ancestor, without following dangling links.
-        let candidate = fullPath;
-        while (true) {
-            try {
-                // The JS realpathSync keeps names as typed: on Windows GIT~1 stays GIT~1
-                // instead of .git, and on macOS node_moduleſ stays as typed though APFS
-                // opens node_modules. native returns the on-disk name the deny-list needs.
-                const realPath = realpathSync.native(candidate);
-                if (!isInsideVault(this.vaultPath, realPath)) {
-                    throw new Error(`Symlink target is outside vault: ${relativePath}. Symbolic links must resolve to a path within the vault directory.`);
-                }
-                // Apply the deny-list to the real target too, so an in-vault alias
-                // (e.g. gitlink -> .git) cannot reach restricted paths.
-                const target = resolve(realPath, relative(candidate, fullPath));
-                const targetRelative = relative(this.vaultPath, target);
-                if (followSymlinks) {
-                    if (!isInsideVault(this.vaultPath, target)) {
-                        throw new Error(`Path traversal not allowed: ${relativePath}. Paths must be within the vault directory.`);
-                    }
-                    if (!this.pathFilter.isAllowedNote(targetRelative)) {
-                        throw new Error(`Access denied: ${relativePath}. The resolved target is restricted.`);
-                    }
-                    return target;
-                }
-                // A restricted lexical path is left to the caller's own check and message.
-                // A note alias (a.md -> LICENSE) must also land on a note.
-                if (targetRelative &&
-                    this.pathFilter.isAllowedForListing(normalizedPath) &&
-                    (!this.pathFilter.isAllowedForListing(targetRelative) ||
-                        (this.pathFilter.isAllowedNote(normalizedPath) && !this.pathFilter.isAllowedNote(targetRelative)))) {
-                    throw new Error(`Access denied: ${relativePath}. The resolved target is restricted.`);
-                }
-                break;
+        // Security check: ensure symlinks don't escape vault boundary
+        try {
+            const realPath = realpathSync(fullPath);
+            const realRelative = relative(this.vaultPath, realPath);
+            if (realRelative.startsWith('..')) {
+                throw new Error(`Symlink target is outside vault: ${relativePath}. Symbolic links must resolve to a path within the vault directory.`);
             }
-            catch (err) {
-                if (!(err instanceof Error) || !('code' in err))
-                    throw err;
-                if (err.code === 'ENOENT') {
+        }
+        catch (err) {
+            if (err instanceof Error && 'code' in err) {
+                const code = err.code;
+                if (code === 'ENOENT') {
+                    // File doesn't exist yet (e.g. writing a new note). Verify the parent directory resolves inside vault.
                     try {
-                        if (lstatSync(candidate).isSymbolicLink()) {
-                            throw new Error(`Cannot resolve symlink: ${relativePath}. Symbolic links must point to an existing path within the vault.`);
+                        const parentReal = realpathSync(dirname(fullPath));
+                        const parentRelative = relative(this.vaultPath, parentReal);
+                        if (parentRelative.startsWith('..')) {
+                            throw new Error(`Symlink target is outside vault: ${relativePath}. Symbolic links must resolve to a path within the vault directory.`);
                         }
                     }
-                    catch (linkError) {
-                        if (!(linkError instanceof Error) || !('code' in linkError) || linkError.code !== 'ENOENT') {
-                            throw linkError;
+                    catch (parentErr) {
+                        // Parent doesn't exist either (will be created by mkdir). Lexical check above is sufficient.
+                        if (parentErr instanceof Error && parentErr.message.includes('outside vault')) {
+                            throw parentErr;
                         }
                     }
-                    const parent = dirname(candidate);
-                    if (candidate === this.vaultPath || parent === candidate)
-                        throw err;
-                    candidate = parent;
                 }
-                else if (err.code === 'ELOOP') {
+                else if (code === 'ELOOP') {
                     throw new Error(`Circular symlink detected: ${relativePath}. The symbolic link chain forms a loop.`);
                 }
-                else if (err.code === 'EACCES' || err.code === 'EPERM') {
+                else if (code === 'EACCES') {
                     throw new Error(`Permission denied resolving symlink: ${relativePath}. Cannot verify the symbolic link target is within the vault.`);
                 }
                 else {
                     throw err;
                 }
             }
+            else {
+                throw err;
+            }
         }
         return fullPath;
-    }
-    async withPathLock(path, fn) {
-        const fullPath = this.resolvePath(path, true);
-        const previous = this.writeChains.get(fullPath) ?? Promise.resolve();
-        let release;
-        const current = new Promise((resolve) => { release = resolve; });
-        this.writeChains.set(fullPath, current);
-        await previous;
-        try {
-            return await fn(fullPath);
-        }
-        finally {
-            release();
-            if (this.writeChains.get(fullPath) === current) {
-                this.writeChains.delete(fullPath);
-            }
-        }
-    }
-    async atomicWrite(fullPath, content) {
-        let mode;
-        try {
-            const target = await stat(fullPath);
-            if (!target.isFile()) {
-                throw new Error(`Cannot write non-regular file: ${relative(this.vaultPath, fullPath) || '/'}`);
-            }
-            mode = target.mode & 0o777;
-            await access(fullPath, constants.W_OK);
-        }
-        catch (error) {
-            if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT')
-                throw error;
-        }
-        await mkdir(dirname(fullPath), { recursive: true });
-        const tmpPath = join(dirname(fullPath), `.mcpvault-${randomUUID()}.tmp`);
-        const file = await open(tmpPath, 'wx', mode ?? 0o666);
-        try {
-            try {
-                await file.writeFile(content, 'utf-8');
-                // Creation applies umask; existing notes must retain their exact permissions.
-                if (mode !== undefined)
-                    await file.chmod(mode);
-                await file.sync();
-            }
-            finally {
-                await file.close();
-            }
-            await rename(tmpPath, fullPath);
-        }
-        catch (error) {
-            try {
-                await unlink(tmpPath);
-            }
-            catch { /* best effort */ }
-            throw error;
-        }
-    }
-    async isExistingDirectory(fullPath) {
-        try {
-            return (await stat(fullPath)).isDirectory();
-        }
-        catch {
-            return false;
-        }
     }
     async readNote(path) {
         path = this.normalizePath(path);
@@ -266,9 +156,6 @@ export class FileSystemService {
         const isDir = await this.isDirectory(path);
         if (isDir) {
             throw new Error(`Cannot read directory as file: ${path}. Use list_directory tool instead.`);
-        }
-        if (!this.pathFilter.isAllowedNote(path)) {
-            throw new Error(`Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`);
         }
         try {
             const content = await readFile(fullPath, 'utf-8');
@@ -292,7 +179,8 @@ export class FileSystemService {
     async writeNote(params) {
         const { content, frontmatter, mode = 'overwrite' } = params;
         const path = this.normalizePath(params.path);
-        if (!this.pathFilter.isAllowedNote(path)) {
+        const fullPath = this.resolvePath(path);
+        if (!this.pathFilter.isAllowed(path)) {
             throw new Error(`Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`);
         }
         // Validate content is a defined string to prevent writing literal "undefined"
@@ -306,59 +194,55 @@ export class FileSystemService {
                 throw new Error(`Invalid frontmatter: ${validation.errors.join(', ')}`);
             }
         }
-        // Serialize the read-modify-write against concurrent writers of the same file,
-        // and replace the file atomically so a torn/partial file is never observed.
-        return this.withPathLock(path, async (fullPath) => {
-            try {
-                let finalContent;
-                if (mode === 'overwrite') {
-                    // Original behavior - replace entire content
+        try {
+            let finalContent;
+            if (mode === 'overwrite') {
+                // Original behavior - replace entire content
+                finalContent = frontmatter
+                    ? this.frontmatterHandler.stringify(frontmatter, content)
+                    : content;
+            }
+            else {
+                // For append/prepend, we need to read existing content
+                let existingNote;
+                try {
+                    existingNote = await this.readNote(path);
+                }
+                catch (error) {
+                    // File doesn't exist, treat as overwrite
                     finalContent = frontmatter
                         ? this.frontmatterHandler.stringify(frontmatter, content)
                         : content;
                 }
-                else {
-                    // For append/prepend, we need to read existing content
-                    let existingNote;
-                    try {
-                        existingNote = this.frontmatterHandler.parse(await readFile(fullPath, 'utf-8'));
+                if (existingNote) {
+                    // Merge frontmatter if provided
+                    const mergedFrontmatter = frontmatter
+                        ? { ...existingNote.frontmatter, ...frontmatter }
+                        : existingNote.frontmatter;
+                    const mergedContent = mode === 'append'
+                        ? existingNote.content + content
+                        : content + existingNote.content;
+                    if (existingNote.matter && existingNote.matter.trim() !== '') {
+                        // Preserve raw formatting for unmodified fields by only applying explicit updates
+                        finalContent = this.frontmatterHandler.preserveStringify(existingNote.matter, frontmatter || {}, mergedContent);
                     }
-                    catch (error) {
-                        if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT')
-                            throw error;
-                        // File doesn't exist, treat as overwrite
-                        finalContent = frontmatter
-                            ? this.frontmatterHandler.stringify(frontmatter, content)
-                            : content;
-                    }
-                    if (existingNote) {
-                        // Merge frontmatter if provided
-                        const mergedFrontmatter = frontmatter
-                            ? { ...existingNote.frontmatter, ...frontmatter }
-                            : existingNote.frontmatter;
-                        const mergedContent = mode === 'append'
-                            ? existingNote.content + content
-                            : content + existingNote.content;
-                        if (existingNote.matter && existingNote.matter.trim() !== '') {
-                            // Preserve raw formatting for unmodified fields by only applying explicit updates
-                            finalContent = this.frontmatterHandler.preserveStringify(existingNote.matter, frontmatter || {}, mergedContent);
-                        }
-                        else {
-                            finalContent = this.frontmatterHandler.stringify(mergedFrontmatter, mergedContent);
-                        }
+                    else {
+                        finalContent = this.frontmatterHandler.stringify(mergedFrontmatter, mergedContent);
                     }
                 }
-                await this.atomicWrite(fullPath, finalContent);
             }
-            catch (error) {
-                throw classifyWriteError(error, path);
-            }
-        });
+            // Create directories if they don't exist
+            await mkdir(dirname(fullPath), { recursive: true });
+            await writeFile(fullPath, finalContent, 'utf-8');
+        }
+        catch (error) {
+            throw classifyWriteError(error, path);
+        }
     }
     async patchNote(params) {
         const { oldString, newString, replaceAll = false } = params;
         const path = this.normalizePath(params.path);
-        if (!this.pathFilter.isAllowedNote(path)) {
+        if (!this.pathFilter.isAllowed(path)) {
             return {
                 success: false,
                 path,
@@ -389,44 +273,44 @@ export class FileSystemService {
             };
         }
         try {
-            return await this.withPathLock(path, async (fullPath) => {
-                const note = await this.readNote(fullPath);
-                // Get the full content with frontmatter
-                const fullContent = note.originalContent;
-                // Count occurrences of oldString
-                const occurrences = fullContent.split(oldString).length - 1;
-                if (occurrences === 0) {
-                    return {
-                        success: false,
-                        path,
-                        message: `String not found in note: "${oldString.substring(0, 50)}${oldString.length > 50 ? '...' : ''}"`,
-                        matchCount: 0
-                    };
-                }
-                // If not replaceAll and multiple occurrences exist, fail
-                if (!replaceAll && occurrences > 1) {
-                    return {
-                        success: false,
-                        path,
-                        message: `Found ${occurrences} occurrences of the string. Use replaceAll=true to replace all occurrences, or provide a more specific string to match exactly one occurrence.`,
-                        matchCount: occurrences
-                    };
-                }
-                // Perform the replacement
-                // Use a replacer function so newString is inserted literally,
-                // without $ replacement pattern expansion ($$, $&, $`, $')
-                const updatedContent = replaceAll
-                    ? fullContent.split(oldString).join(newString)
-                    : fullContent.replace(oldString, () => newString);
-                // Write the updated content atomically
-                await this.atomicWrite(fullPath, updatedContent);
+            // Read the existing note
+            const note = await this.readNote(path);
+            // Get the full content with frontmatter
+            const fullContent = note.originalContent;
+            // Count occurrences of oldString
+            const occurrences = fullContent.split(oldString).length - 1;
+            if (occurrences === 0) {
                 return {
-                    success: true,
+                    success: false,
                     path,
-                    message: `Successfully replaced ${replaceAll ? occurrences : 1} occurrence${occurrences > 1 ? 's' : ''}`,
+                    message: `String not found in note: "${oldString.substring(0, 50)}${oldString.length > 50 ? '...' : ''}"`,
+                    matchCount: 0
+                };
+            }
+            // If not replaceAll and multiple occurrences exist, fail
+            if (!replaceAll && occurrences > 1) {
+                return {
+                    success: false,
+                    path,
+                    message: `Found ${occurrences} occurrences of the string. Use replaceAll=true to replace all occurrences, or provide a more specific string to match exactly one occurrence.`,
                     matchCount: occurrences
                 };
-            });
+            }
+            // Perform the replacement
+            // Use a replacer function so newString is inserted literally,
+            // without $ replacement pattern expansion ($$, $&, $`, $')
+            const updatedContent = replaceAll
+                ? fullContent.split(oldString).join(newString)
+                : fullContent.replace(oldString, () => newString);
+            // Write the updated content
+            const fullPath = this.resolvePath(path);
+            await writeFile(fullPath, updatedContent, 'utf-8');
+            return {
+                success: true,
+                path,
+                message: `Successfully replaced ${replaceAll ? occurrences : 1} occurrence${occurrences > 1 ? 's' : ''}`,
+                matchCount: occurrences
+            };
         }
         catch (error) {
             return {
@@ -453,13 +337,10 @@ export class FileSystemService {
                     // Follow symlinks that resolve inside the vault
                     try {
                         const entryFullPath = join(fullPath, entry.name);
-                        const realPath = realpathSync.native(entryFullPath);
-                        if (!isInsideVault(this.vaultPath, realPath)) {
-                            continue; // Symlink target outside vault, skip silently
-                        }
+                        const realPath = realpathSync(entryFullPath);
                         const realRelative = relative(this.vaultPath, realPath);
-                        if (realRelative && !this.pathFilter.isAllowedForListing(realRelative)) {
-                            continue; // Symlink target is restricted (e.g. .git), skip silently
+                        if (realRelative.startsWith('..')) {
+                            continue; // Symlink target outside vault, skip silently
                         }
                         const targetStat = await stat(entryFullPath);
                         if (targetStat.isDirectory()) {
@@ -528,108 +409,6 @@ export class FileSystemService {
             return false;
         }
     }
-    async deleteNote(params) {
-        const { trashMode = 'none' } = params;
-        const path = this.normalizePath(params.path);
-        const confirmPath = this.normalizePath(params.confirmPath);
-        // Confirmation check - paths must match exactly
-        if (path !== confirmPath) {
-            return {
-                success: false,
-                path: path,
-                message: "Deletion cancelled: confirmation path does not match. For safety, both 'path' and 'confirmPath' must be identical."
-            };
-        }
-        const fullPath = this.resolvePath(path);
-        if (!this.pathFilter.isAllowed(path)) {
-            return {
-                success: false,
-                path: path,
-                message: `Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`
-            };
-        }
-        try {
-            // Check if it's a directory first (can't delete directories with this method)
-            const isDir = await this.isDirectory(path);
-            if (isDir) {
-                return {
-                    success: false,
-                    path: path,
-                    message: `Cannot delete: ${path} is not a file`
-                };
-            }
-            if (!this.pathFilter.isAllowedNote(path)) {
-                return {
-                    success: false,
-                    path: path,
-                    message: `Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`
-                };
-            }
-            if (trashMode === 'local') {
-                const trashDir = join(this.vaultPath, '.trash');
-                const trashPath = join(trashDir, path);
-                // Ensure trash directory exists
-                await mkdir(dirname(trashPath), { recursive: true });
-                // Handle collisions by appending a timestamp
-                let finalTrashPath = trashPath;
-                try {
-                    await access(finalTrashPath, constants.F_OK);
-                    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-                    const ext = path.endsWith('.md') ? '.md' : '';
-                    const base = ext ? path.slice(0, -ext.length) : path;
-                    const collidedPath = `${base}-${timestamp}${ext}`;
-                    finalTrashPath = join(trashDir, collidedPath);
-                }
-                catch {
-                    // File does not exist in trash, no collision
-                }
-                await rename(fullPath, finalTrashPath);
-                return {
-                    success: true,
-                    path: path,
-                    message: `Successfully moved note to vault trash: ${path}`
-                };
-            }
-            if (trashMode === 'system') {
-                await trash(fullPath, { glob: false });
-                return {
-                    success: true,
-                    path: path,
-                    message: `Successfully moved note to system trash: ${path}`
-                };
-            }
-            // Perform the deletion using Node.js native API
-            await unlink(fullPath);
-            return {
-                success: true,
-                path: path,
-                message: `Successfully deleted note: ${path}. This action cannot be undone.`
-            };
-        }
-        catch (error) {
-            if (error instanceof Error && 'code' in error) {
-                if (error.code === 'ENOENT') {
-                    return {
-                        success: false,
-                        path: path,
-                        message: `File not found: ${path}. Use list_directory to see available files.`
-                    };
-                }
-                if (error.code === 'EACCES') {
-                    return {
-                        success: false,
-                        path: path,
-                        message: `Permission denied: ${path}. The file exists but cannot be deleted due to filesystem permissions.`
-                    };
-                }
-            }
-            return {
-                success: false,
-                path: path,
-                message: `Failed to delete file: ${path} - ${error instanceof Error ? error.message : 'Unknown error'}`
-            };
-        }
-    }
     async moveNote(params) {
         const { overwrite = false } = params;
         const oldPath = this.normalizePath(params.oldPath);
@@ -652,54 +431,20 @@ export class FileSystemService {
         }
         const oldFullPath = this.resolvePath(oldPath);
         const newFullPath = this.resolvePath(newPath);
-        // Directories fall through to the directory errors below.
-        for (const [path, fullPath] of [[oldPath, oldFullPath], [newPath, newFullPath]]) {
-            if (!this.pathFilter.isAllowedNote(path) && !(await this.isExistingDirectory(fullPath))) {
-                return {
-                    success: false,
-                    oldPath,
-                    newPath,
-                    message: `Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`
-                };
-            }
-        }
-        if (oldFullPath === newFullPath) {
-            return {
-                success: false,
-                oldPath,
-                newPath,
-                message: `Source and target paths are the same: ${oldPath}. Please provide a different target path.`
-            };
-        }
-        const sourceDirectoryResult = {
-            success: false,
-            oldPath,
-            newPath,
-            message: `Source path is a directory: ${oldPath}. Please provide a file path.`
-        };
-        const targetDirectoryResult = {
-            success: false,
-            oldPath,
-            newPath,
-            message: `Target path is a directory: ${newPath}. Please provide a file path.`
-        };
-        const sourceMissingResult = {
-            success: false,
-            oldPath,
-            newPath,
-            message: `Source file not found: ${oldPath}. Use list_directory to see available files.`
-        };
         try {
+            // Read source content (will throw ENOENT if not found)
             let content;
             try {
                 content = await readFile(oldFullPath, 'utf-8');
             }
             catch (error) {
                 if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-                    return sourceMissingResult;
-                }
-                if (error instanceof Error && 'code' in error && error.code === 'EISDIR') {
-                    return sourceDirectoryResult;
+                    return {
+                        success: false,
+                        oldPath,
+                        newPath,
+                        message: `Source file not found: ${oldPath}. Use list_directory to see available files.`
+                    };
                 }
                 throw error;
             }
@@ -716,29 +461,13 @@ export class FileSystemService {
                 }
             }
             catch (error) {
-                if (error instanceof Error && 'code' in error) {
-                    if (error.code === 'EISDIR') {
-                        return targetDirectoryResult;
-                    }
-                    // Inspect only after a failed write; these codes also cover Windows directories.
-                    if (error.code === 'EEXIST' || error.code === 'EPERM' || error.code === 'EACCES') {
-                        try {
-                            if ((await stat(newFullPath)).isDirectory()) {
-                                return targetDirectoryResult;
-                            }
-                        }
-                        catch {
-                            // Preserve the write error if the target changed or cannot be inspected.
-                        }
-                    }
-                    if (error.code === 'EEXIST') {
-                        return {
-                            success: false,
-                            oldPath,
-                            newPath,
-                            message: `Target file already exists: ${newPath}. Use overwrite=true to replace it.`
-                        };
-                    }
+                if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
+                    return {
+                        success: false,
+                        oldPath,
+                        newPath,
+                        message: `Target file already exists: ${newPath}. Use overwrite=true to replace it.`
+                    };
                 }
                 throw error;
             }
@@ -788,16 +517,6 @@ export class FileSystemService {
                 oldPath,
                 newPath,
                 message: `Access denied: ${newPath}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`
-            };
-        }
-        // A rename must not turn a non-note (LICENSE, credentials.json) into a
-        // readable note, or a written note into a non-note (run.sh).
-        if (this.pathFilter.isAllowedNote(oldPath) !== this.pathFilter.isAllowedNote(newPath)) {
-            return {
-                success: false,
-                oldPath,
-                newPath,
-                message: `Access denied: ${oldPath} -> ${newPath}. move_file cannot move a note to a non-note path or a non-note file to a note path.`
             };
         }
         const oldFullPath = this.resolvePath(oldPath);
@@ -901,7 +620,7 @@ export class FileSystemService {
         }
         const results = await Promise.allSettled(paths.map(async (rawPath) => {
             const path = this.normalizePath(rawPath);
-            if (!this.pathFilter.isAllowedNote(path)) {
+            if (!this.pathFilter.isAllowed(path)) {
                 throw new Error(`Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`);
             }
             const note = await this.readNote(path);
@@ -935,28 +654,39 @@ export class FileSystemService {
     async updateFrontmatter(params) {
         const { frontmatter, merge = true } = params;
         const path = this.normalizePath(params.path);
-        if (!this.pathFilter.isAllowedNote(path)) {
+        if (!this.pathFilter.isAllowed(path)) {
             throw new Error(`Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`);
         }
-        return this.withPathLock(path, async (fullPath) => {
-            const note = await this.readNote(fullPath);
-            const newFrontmatter = merge
-                ? { ...note.frontmatter, ...frontmatter }
-                : frontmatter;
-            const validation = this.frontmatterHandler.validate(newFrontmatter);
-            if (!validation.isValid) {
-                throw new Error(`Invalid frontmatter: ${validation.errors.join(', ')}`);
-            }
-            const updatedContent = merge && note.matter && note.matter.trim() !== ''
-                ? this.frontmatterHandler.preserveStringify(note.matter, frontmatter, note.content)
-                : this.frontmatterHandler.stringify(newFrontmatter, note.content);
-            await this.atomicWrite(fullPath, updatedContent);
-        });
+        // Read the existing note
+        const note = await this.readNote(path);
+        // Prepare new frontmatter
+        const newFrontmatter = merge
+            ? { ...note.frontmatter, ...frontmatter }
+            : frontmatter;
+        // Validate the new frontmatter
+        const validation = this.frontmatterHandler.validate(newFrontmatter);
+        if (!validation.isValid) {
+            throw new Error(`Invalid frontmatter: ${validation.errors.join(', ')}`);
+        }
+        const fullPath = this.resolvePath(path);
+        if (merge && note.matter && note.matter.trim() !== '') {
+            // Preserve raw formatting for unmodified fields
+            const updatedContent = this.frontmatterHandler.preserveStringify(note.matter, frontmatter, note.content);
+            await writeFile(fullPath, updatedContent, 'utf-8');
+        }
+        else {
+            // Replace frontmatter entirely (or no existing matter to preserve)
+            await this.writeNote({
+                path,
+                content: note.content,
+                frontmatter: newFrontmatter
+            });
+        }
     }
     async getNotesInfo(paths) {
         const results = await Promise.allSettled(paths.map(async (rawPath) => {
             const path = this.normalizePath(rawPath);
-            if (!this.pathFilter.isAllowedNote(path)) {
+            if (!this.pathFilter.isAllowed(path)) {
                 throw new Error(`Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`);
             }
             const fullPath = this.resolvePath(path);
@@ -975,7 +705,7 @@ export class FileSystemService {
             // Quick check for frontmatter without reading full content
             const file = await readFile(fullPath, 'utf-8');
             const firstChunk = file.slice(0, 100);
-            const hasFrontmatter = /^---\r?\n/.test(firstChunk);
+            const hasFrontmatter = firstChunk.startsWith('---\n');
             return {
                 path,
                 size,
@@ -984,18 +714,15 @@ export class FileSystemService {
                 obsidianUri: generateObsidianUri(this.vaultPath, path)
             };
         }));
-        // Keep request order; failed paths become { path, error } entries
-        return results.map((result, index) => result.status === 'fulfilled'
-            ? result.value
-            : {
-                path: paths[index] || '',
-                error: result.reason instanceof Error ? result.reason.message : 'Unknown error'
-            });
+        // Return only successful results, filter out failed ones
+        return results
+            .filter((result) => result.status === 'fulfilled')
+            .map(result => result.value);
     }
     async manageTags(params) {
         const { operation, tags = [] } = params;
         const path = this.normalizePath(params.path);
-        if (!this.pathFilter.isAllowedNote(path)) {
+        if (!this.pathFilter.isAllowed(path)) {
             return {
                 path,
                 operation,
@@ -1005,73 +732,72 @@ export class FileSystemService {
             };
         }
         try {
-            return await this.withPathLock(path, async (fullPath) => {
-                const note = await this.readNote(fullPath);
-                let currentTags = [];
-                // Extract tags from frontmatter
-                if (note.frontmatter.tags) {
-                    if (Array.isArray(note.frontmatter.tags)) {
-                        currentTags = note.frontmatter.tags;
-                    }
-                    else if (typeof note.frontmatter.tags === 'string') {
-                        currentTags = [note.frontmatter.tags];
-                    }
+            const note = await this.readNote(path);
+            let currentTags = [];
+            // Extract tags from frontmatter
+            if (note.frontmatter.tags) {
+                if (Array.isArray(note.frontmatter.tags)) {
+                    currentTags = note.frontmatter.tags;
                 }
-                // Also extract inline tags from content
-                const inlineTagMatches = note.content.match(/#[a-zA-Z0-9_-]+/g) || [];
-                const inlineTags = inlineTagMatches.map(tag => tag.slice(1)); // Remove #
-                currentTags = [...new Set([...currentTags, ...inlineTags])]; // Deduplicate
-                if (operation === 'list') {
-                    return {
-                        path,
-                        operation,
-                        tags: currentTags,
-                        success: true
-                    };
+                else if (typeof note.frontmatter.tags === 'string') {
+                    currentTags = [note.frontmatter.tags];
                 }
-                let newTags = [...currentTags];
-                if (operation === 'add') {
-                    for (const tag of tags) {
-                        if (!newTags.includes(tag)) {
-                            newTags.push(tag);
-                        }
-                    }
-                }
-                else if (operation === 'remove') {
-                    newTags = newTags.filter(tag => !tags.includes(tag));
-                }
-                // Build tag updates for preserveStringify
-                const tagUpdates = {};
-                if (newTags.length > 0) {
-                    tagUpdates.tags = newTags;
-                }
-                else {
-                    tagUpdates.tags = undefined;
-                }
-                // Write back the note with updated frontmatter, preserving raw formatting for unmodified fields
-                let updatedContent;
-                if (note.matter && note.matter.trim() !== '') {
-                    updatedContent = this.frontmatterHandler.preserveStringify(note.matter, tagUpdates, note.content);
-                }
-                else {
-                    const updatedFrontmatter = { ...note.frontmatter };
-                    if (newTags.length > 0) {
-                        updatedFrontmatter.tags = newTags;
-                    }
-                    else {
-                        delete updatedFrontmatter.tags;
-                    }
-                    updatedContent = this.frontmatterHandler.stringify(updatedFrontmatter, note.content);
-                }
-                await this.atomicWrite(fullPath, updatedContent);
+            }
+            // Also extract inline tags from content
+            const inlineTagMatches = note.content.match(/#[a-zA-Z0-9_-]+/g) || [];
+            const inlineTags = inlineTagMatches.map(tag => tag.slice(1)); // Remove #
+            currentTags = [...new Set([...currentTags, ...inlineTags])]; // Deduplicate
+            if (operation === 'list') {
                 return {
                     path,
                     operation,
-                    tags: newTags,
-                    success: true,
-                    message: `Successfully ${operation === 'add' ? 'added' : 'removed'} tags`
+                    tags: currentTags,
+                    success: true
                 };
-            });
+            }
+            let newTags = [...currentTags];
+            if (operation === 'add') {
+                for (const tag of tags) {
+                    if (!newTags.includes(tag)) {
+                        newTags.push(tag);
+                    }
+                }
+            }
+            else if (operation === 'remove') {
+                newTags = newTags.filter(tag => !tags.includes(tag));
+            }
+            // Build tag updates for preserveStringify
+            const tagUpdates = {};
+            if (newTags.length > 0) {
+                tagUpdates.tags = newTags;
+            }
+            else {
+                tagUpdates.tags = undefined;
+            }
+            // Write back the note with updated frontmatter, preserving raw formatting for unmodified fields
+            let updatedContent;
+            if (note.matter && note.matter.trim() !== '') {
+                updatedContent = this.frontmatterHandler.preserveStringify(note.matter, tagUpdates, note.content);
+            }
+            else {
+                const updatedFrontmatter = { ...note.frontmatter };
+                if (newTags.length > 0) {
+                    updatedFrontmatter.tags = newTags;
+                }
+                else {
+                    delete updatedFrontmatter.tags;
+                }
+                updatedContent = this.frontmatterHandler.stringify(updatedFrontmatter, note.content);
+            }
+            const fullPath = this.resolvePath(path);
+            await writeFile(fullPath, updatedContent, 'utf-8');
+            return {
+                path,
+                operation,
+                tags: newTags,
+                success: true,
+                message: `Successfully ${operation === 'add' ? 'added' : 'removed'} tags`
+            };
         }
         catch (error) {
             return {
@@ -1143,7 +869,7 @@ export class FileSystemService {
     }
     async getNoteOutline(path) {
         path = this.normalizePath(path);
-        if (!this.pathFilter.isAllowedNote(path)) {
+        if (!this.pathFilter.isAllowed(path)) {
             throw new Error(`Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`);
         }
         const fullPath = this.resolvePath(path);
@@ -1221,7 +947,7 @@ export class FileSystemService {
     }
     async readNoteLines(params) {
         const path = this.normalizePath(params.path);
-        if (!this.pathFilter.isAllowedNote(path)) {
+        if (!this.pathFilter.isAllowed(path)) {
             throw new Error(`Access denied: ${path}. This path is restricted (system files like .obsidian, .git, and dotfiles are not accessible).`);
         }
         const fullPath = this.resolvePath(path);
@@ -1253,7 +979,7 @@ export class FileSystemService {
                     await scanDirectory(fullEntryPath, entryRelativePath);
                 }
                 else if (entry.isFile()) {
-                    if (!this.pathFilter.isAllowedNote(entryRelativePath)) {
+                    if (!this.pathFilter.isAllowed(entryRelativePath)) {
                         continue;
                     }
                     totalNotes++;
@@ -1285,7 +1011,7 @@ export class FileSystemService {
             recentlyModified: recentFiles
         };
     }
-    async listAllTags(options = {}) {
+    async listAllTags() {
         const tagCounts = new Map();
         const inlineTagRegex = /(?:^|\s)#([a-zA-Z][a-zA-Z0-9_/\-]*)/g;
         const scanDirectory = async (dirPath, relativePath = '') => {
@@ -1298,7 +1024,7 @@ export class FileSystemService {
                         continue;
                     await scanDirectory(fullEntryPath, entryRelativePath);
                 }
-                else if (entry.isFile() && this.pathFilter.isAllowedNote(entryRelativePath)) {
+                else if (entry.isFile() && this.pathFilter.isAllowed(entryRelativePath)) {
                     try {
                         const content = await readFile(fullEntryPath, 'utf-8');
                         const parsed = this.frontmatterHandler.parse(content);
@@ -1326,11 +1052,8 @@ export class FileSystemService {
             }
         };
         await scanDirectory(this.vaultPath);
-        const { limit, minCount } = options;
-        const tags = Array.from(tagCounts.entries())
+        return Array.from(tagCounts.entries())
             .map(([tag, count]) => ({ tag, count }))
-            .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
-            .filter((t) => minCount === undefined || t.count >= minCount);
-        return limit === undefined ? tags : tags.slice(0, limit);
+            .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
     }
 }
