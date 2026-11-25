@@ -28,12 +28,12 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.0.0",
+    "@modelcontextprotocol/server": "2.4.0",
     "gray-matter": "4.0.3",
     "yaml": "2.9.0"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.0.0",
+    "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "26.2.0",
     "typescript": "7.0.2"
   },
