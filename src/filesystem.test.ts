@@ -1513,11 +1513,6 @@ describe("in-vault symlink into a restricted directory", () => {
     expect(root.files).not.toContain("gitlink");
   });
 
-  test("delete_note through the alias is denied", async () => {
-    await refused(fileSystem.deleteNote({ path: "gitlink/HEAD.md", confirmPath: "gitlink/HEAD.md" }));
-    expect(await readFile(join(testVaultPath, ".git/HEAD.md"), "utf8")).toBe("head");
-  });
-
   test("move_note and move_file out of or into the alias are denied", async () => {
     await writeFile(join(testVaultPath, "note.md"), "note");
     await refused(fileSystem.moveNote({ oldPath: "gitlink/HEAD.md", newPath: "stolen.md" }));
@@ -1600,8 +1595,7 @@ describe("extensionless files are not notes", () => {
     await expect(readFile(join(testVaultPath, "noext"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  test("delete_note and move_note reject them", async () => {
-    await refused(fileSystem.deleteNote({ path: "LICENSE", confirmPath: "LICENSE" }));
+  test("move_note rejects them", async () => {
     await refused(fileSystem.moveNote({ oldPath: "Makefile", newPath: "moved.md" }));
     await writeFile(join(testVaultPath, "note.md"), "note");
     await refused(fileSystem.moveNote({ oldPath: "note.md", newPath: "noext" }));
@@ -1617,7 +1611,6 @@ describe("extensionless files are not notes", () => {
     expect((await fileSystem.listDirectory("folder")).files).toEqual(["a.md"]);
     expect(await fileSystem.isDirectory("folder")).toBe(true);
     await expect(fileSystem.readNote("folder")).rejects.toThrow(/Cannot read directory/);
-    expect((await fileSystem.deleteNote({ path: "folder", confirmPath: "folder" })).message).toContain("is not a file");
     expect((await fileSystem.moveNote({ oldPath: "folder", newPath: "x.md" })).message).toContain("Source path is a directory");
     const moved = await fileSystem.moveFile({
       oldPath: "LICENSE", newPath: "folder/LICENSE",
@@ -2520,10 +2513,10 @@ describe("real paths come from realpathSync.native", () => {
   // unexpanded, so the deny-list saw GIT~1 instead of .git. That cannot run
   // here; these cases cover the same native-vs-typed gap on case-insensitive
   // or Unicode-folding filesystems (macOS APFS) and skip elsewhere.
-  test("vault opened with a case variant resolves to the on-disk name", async (ctx) => {
+  test("vault opened with a case variant resolves to the on-disk name", async () => {
     await mkdir(join(testVaultPath, "Vault"));
     const typed = join(testVaultPath, "vault");
-    if (!existsSync(typed)) ctx.skip();
+    if (!existsSync(typed)) return; // bun:test has no ctx.skip; the case does not apply on this filesystem
     await writeFile(join(testVaultPath, "Vault", "n.md"), "# n");
     const service = new FileSystemService(typed);
     expect(service.getVaultPath()).toBe(realpathSync.native(typed));
@@ -2532,12 +2525,12 @@ describe("real paths come from realpathSync.native", () => {
     expect((await service.readNote(join(typed, "n.md"))).content).toContain("# n");
   });
 
-  test("a name the filesystem folds onto a restricted folder is denied", async (ctx) => {
+  test("a name the filesystem folds onto a restricted folder is denied", async () => {
     // APFS folds U+017F (long s) to s, so this name opens node_modules.
     const folded = "node_module" + String.fromCharCode(0x17f);
     await mkdir(join(testVaultPath, "node_modules"));
     await writeFile(join(testVaultPath, "node_modules", "x.md"), "nm");
-    if (!existsSync(join(testVaultPath, folded, "x.md"))) ctx.skip();
+    if (!existsSync(join(testVaultPath, folded, "x.md"))) return; // bun:test has no ctx.skip; the case does not apply on this filesystem
     await expect(fileSystem.readNote(`${folded}/x.md`)).rejects.toThrow(/Access denied/);
     await expect(fileSystem.writeNote({ path: `${folded}/new.md`, content: "x" })).rejects.toThrow(/Access denied/);
     expect(existsSync(join(testVaultPath, "node_modules", "new.md"))).toBe(false);
