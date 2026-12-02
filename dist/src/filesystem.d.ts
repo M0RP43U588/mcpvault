@@ -1,7 +1,7 @@
 import { relative, isAbsolute } from 'path';
 import { FrontmatterHandler } from './frontmatter.js';
 import { PathFilter } from './pathfilter.js';
-import type { ParsedNote, DirectoryListing, NoteWriteParams, MoveNoteParams, MoveFileParams, MoveResult, BatchReadParams, BatchReadResult, UpdateFrontmatterParams, NoteInfo, TagManagementParams, TagManagementResult, PatchNoteParams, PatchNoteResult, VaultStats, NoteHeading, ReadNoteLinesParams } from './types.js';
+import type { ParsedNote, DirectoryListing, NoteWriteParams, MoveNoteParams, MoveFileParams, MoveResult, BatchReadParams, BatchReadResult, UpdateFrontmatterParams, NoteInfo, NoteInfoError, TagManagementParams, TagManagementResult, PatchNoteParams, PatchNoteResult, VaultStats, NoteHeading, ReadNoteLinesParams } from './types.js';
 /**
  * True when `target` is `vault` or sits inside it. A cross-drive target on
  * Windows makes `relative()` return an absolute path ("D:\\x"), which a plain
@@ -38,6 +38,7 @@ export declare class FileSystemService {
     private resolvePath;
     private withPathLock;
     private atomicWrite;
+    private isExistingDirectory;
     readNote(path: string): Promise<ParsedNote>;
     writeNote(params: NoteWriteParams): Promise<void>;
     patchNote(params: PatchNoteParams): Promise<PatchNoteResult>;
@@ -48,7 +49,7 @@ export declare class FileSystemService {
     moveFile(params: MoveFileParams): Promise<MoveResult>;
     readMultipleNotes(params: BatchReadParams): Promise<BatchReadResult>;
     updateFrontmatter(params: UpdateFrontmatterParams): Promise<void>;
-    getNotesInfo(paths: string[]): Promise<NoteInfo[]>;
+    getNotesInfo(paths: string[]): Promise<Array<NoteInfo | NoteInfoError>>;
     manageTags(params: TagManagementParams): Promise<TagManagementResult>;
     getVaultPath(): string;
     /**
@@ -70,7 +71,10 @@ export declare class FileSystemService {
     getNoteOutline(path: string): Promise<NoteHeading[]>;
     readNoteLines(params: ReadNoteLinesParams): Promise<string>;
     getVaultStats(recentCount?: number): Promise<VaultStats>;
-    listAllTags(): Promise<Array<{
+    listAllTags(options?: {
+        limit?: number | undefined;
+        minCount?: number | undefined;
+    }): Promise<Array<{
         tag: string;
         count: number;
     }>>;
