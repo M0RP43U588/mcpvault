@@ -2591,28 +2591,6 @@ describe("data integrity and correctness regressions", () => {
     expect((await stat(join(testVaultPath, "renamed.md"))).mode & 0o777).toBe(0o600);
   });
 
-  test("delete_note rejects invalid trashMode without deleting the file", async () => {
-    await writeFile(join(testVaultPath, "keep.md"), "safe");
-    const result = await fileSystem.deleteNote({
-      path: "keep.md",
-      confirmPath: "keep.md",
-      trashMode: "vault" as any
-    });
-    expect(result.success).toBe(false);
-    expect(result.message).toContain("Invalid trashMode");
-    expect(await readFile(join(testVaultPath, "keep.md"), "utf-8")).toBe("safe");
-  });
-
-  test("delete_note local trash collision preserves non-.md note extensions", async () => {
-    await writeFile(join(testVaultPath, "note.txt"), "v1");
-    expect((await fileSystem.deleteNote({ path: "note.txt", confirmPath: "note.txt", trashMode: "local" })).success).toBe(true);
-    await writeFile(join(testVaultPath, "note.txt"), "v2");
-    expect((await fileSystem.deleteNote({ path: "note.txt", confirmPath: "note.txt", trashMode: "local" })).success).toBe(true);
-    const trashed = await readdir(join(testVaultPath, ".trash"));
-    expect(trashed.every(name => name.endsWith(".txt"))).toBe(true);
-    expect(trashed).toHaveLength(2);
-  });
-
   test("manage_tags add/remove only mutates frontmatter and leaves inline tags alone (#275)", async () => {
     await writeFile(join(testVaultPath, "tags.md"), "---\ntags: coffee\n---\nSome #work/project and #home.");
     const added = await fileSystem.manageTags({ path: "tags.md", operation: "add", tags: ["new"] });

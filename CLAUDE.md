@@ -48,9 +48,7 @@ bun run test       # bun test (vitest imports are rewritten to bun:test; vitest 
 ```
 `dist/` is committed (as upstream does). Rebuild and commit it in the same change as any `src/` change, and never trust a prebuilt `dist/` from upstream.
 
-Known, accepted advisories (re-check on every update):
-- `@modelcontextprotocol/client` 2.0.0, GHSA-6qxp-vccf-f47h (OAuth): dev-only (tests), and OAuth is never used.
-- `sprintf-js` 1.0.3, GHSA-hp3w-g68c-fv3c (via gray-matter > js-yaml > argparse): `argparse` is only used by js-yaml's CLI and is outside the runtime import graph.
+Accepted advisories live in `fork/accepted-advisories.txt` (currently none; cross-spawn is pinned to 7.1.2 via `overrides`).
 
 ## Upstream sync
 Remotes: `origin` = my fork (primary branch is always `main`), `upstream` = bitbonsai/mcpvault (push URL `DISABLED`). Bumps follow `.claude/skills/bump/SKILL.md`: cloud prepares branch `claude/bump-mcpvault-<tag>` (rebase onto the tag, rebuilt `dist/`, `fork/check.sh`), the Mac runs `bash fork/finalize-bump.sh <tag>` (verify, move `main` and `upstream-release`, delete the branch). Review focus: dependency changes (mirrored by hand as exact pins into `bun.lock`), path handling and symlink checks (`src/pathfilter.ts`, `normalizePath`, `resolvePath`), write/move ops, anything reintroducing delete or `trash`, network calls or transports, `.claude/`, `.github/`, `scripts/`. `website-shibumi/`, `skills/`, `benchmarks/` and deploy files are upstream-only: accept without review. Accepted advisories live in `fork/accepted-advisories.txt`. After a bump only `main` remains.

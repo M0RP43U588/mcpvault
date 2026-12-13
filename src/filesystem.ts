@@ -1,7 +1,6 @@
-import { join, resolve, relative, dirname, extname, isAbsolute, sep } from 'path';
+import { join, resolve, relative, dirname, isAbsolute, sep } from 'path';
 import { homedir } from 'os';
 import { readdir, stat, readFile, writeFile, open, unlink, mkdir, access, rename, copyFile, link, chmod } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { constants, lstatSync, realpathSync } from 'node:fs';
 import { FrontmatterHandler } from './frontmatter.js';
 import { PathFilter } from './pathfilter.js';
@@ -69,7 +68,6 @@ function stripAtxClosingSequence(text: string): string {
 }
 
 const VALID_WRITE_MODES = new Set(['overwrite', 'append', 'prepend']);
-const VALID_TRASH_MODES = new Set(['none', 'local', 'system']);
 const VALID_TAG_OPERATIONS = new Set(['add', 'remove', 'list']);
 const INLINE_TAG_REGEX = /(?:^|\s)#([a-zA-Z][a-zA-Z0-9_/\-]*)/g;
 
